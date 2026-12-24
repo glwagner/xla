@@ -12624,6 +12624,31 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       DynamicUpdateSliceOfReplicatedOperandWithEnzymeOpt) {
+  // The operand is replicated and the result is tiled: the operand has to be
+  // resharded before the update is selected into it.
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %input = f32[4,4] parameter(0), sharding={replicated}
+  %update = f32[2,4] parameter(1), sharding={replicated}
+  %constant.0 = s32[] constant(1)
+  %constant.1 = s32[] constant(0)
+  ROOT %dus = f32[4,4] dynamic-update-slice(%input, %update, %constant.0, %constant.1), sharding={devices=[2,1]<=[2]}
+})";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, AllOf(op::Select(), op::Shape("f32[2,4]")));
+}
+
+TEST_P(SpmdPartitioningTest,
        DynamicUpdateSliceOfReshapeOfSliceShardedWithEnzymeOpt) {
   absl::string_view hlo_string = R"(
 HloModule module
