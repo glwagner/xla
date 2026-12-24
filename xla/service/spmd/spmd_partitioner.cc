@@ -6382,16 +6382,14 @@ SpmdPartitioningVisitor::HandleDUSAllPartitionedSliceDimsHaveConstantIndices(
     has_dynamic_start = true;
   }
 
-  // Everything below works on shards of the result's layout. An operand whose
-  // shards have another shape (for example a replicated array updated into a
-  // tiled one) has to be resharded first. An operand whose shards have the
-  // result's shape but another device order is used as it is, as before.
-  PartitionedHlo input = GetPartitionedHlo(input_tensor);
-  if (!ShapeUtil::Compatible(
-          input.hlo()->shape(),
-          MakePartitionedShape(hlo->shape(), hlo->sharding()))) {
-    input = input.Reshard(hlo->sharding());
-  }
+  // Everything below works on shards of the result's layout, so the operand is
+  // resharded to it. That covers an operand whose shards have another shape
+  // (a replicated array updated into a tiled one), and an operand whose shards
+  // have the result's shape but sit on other devices (another device order of
+  // the same mesh): used as it is, each device would update the tile of
+  // another device.
+  PartitionedHlo input =
+      GetPartitionedHlo(input_tensor).Reshard(hlo->sharding());
   HloInstruction* current_result = input.hlo();
 
   if (!has_dynamic_start) {

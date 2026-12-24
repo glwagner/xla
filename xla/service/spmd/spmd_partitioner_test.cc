@@ -212,7 +212,7 @@ class SpmdPartitioningTest
   // Every parameter and the root must be an f32 array.
   absl::StatusOr<std::unique_ptr<HloModule>> PartitionAndCheckValues(
       absl::string_view hlo_module, int64_t num_devices,
-      absl::string_view reference_module = "") {
+      absl::string_view reference_module = "", bool enable_enzyme_opt = false) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> original,
                           ParseAndReturnVerifiedModule(hlo_module));
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> reference,
@@ -234,8 +234,10 @@ class SpmdPartitioningTest
     ABSL_ASSIGN_OR_RETURN(Literal expected,
                           HloEvaluator().Evaluate(*reference, inputs));
 
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                          PartitionComputation(hlo_module, num_devices));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(hlo_module, num_devices, SpmdPartitionerOptions(),
+                             enable_enzyme_opt));
     std::vector<std::unique_ptr<HloModule>> device_modules;
     std::vector<std::vector<Literal>> device_inputs(num_devices);
     for (int64_t d = 0; d < num_devices; ++d) {
@@ -12861,9 +12863,12 @@ TEST_P(SpmdPartitioningTest, DynamicUpdateSliceInputAxisMismatchWithEnzymeOpt) {
                                             SpmdPartitionerOptions(),
                                             /*enable_enzyme_opt=*/true));
   const HloInstruction* root = module->entry_computation()->root_instruction();
+  // The operand's shards have the shape of the result's but belong to other
+  // devices, so the operand is moved first.
   EXPECT_THAT(root,
-              AllOf(op::Select(_, op::Parameter(0), _), op::Shape("f32[4,8]")));
-  EXPECT_FALSE(absl::c_any_of(
+              AllOf(op::Select(_, op::CollectivePermute(op::Parameter(0)), _),
+                    op::Shape("f32[4,8]")));
+  EXPECT_TRUE(absl::c_any_of(
       module->entry_computation()->instructions(),
       [](const HloInstruction* instr) {
         return instr->opcode() == HloOpcode::kCollectivePermute &&
@@ -12889,9 +12894,12 @@ TEST_P(SpmdPartitioningTest,
                                             SpmdPartitionerOptions(),
                                             /*enable_enzyme_opt=*/true));
   const HloInstruction* root = module->entry_computation()->root_instruction();
+  // The operand's shards have the shape of the result's but belong to other
+  // devices, so the operand is moved first.
   EXPECT_THAT(root,
-              AllOf(op::Select(_, op::Parameter(0), _), op::Shape("f32[4,4]")));
-  EXPECT_FALSE(absl::c_any_of(
+              AllOf(op::Select(_, op::CollectivePermute(op::Parameter(0)), _),
+                    op::Shape("f32[4,4]")));
+  EXPECT_TRUE(absl::c_any_of(
       module->entry_computation()->instructions(),
       [](const HloInstruction* instr) {
         return instr->opcode() == HloOpcode::kCollectivePermute &&
@@ -12918,7 +12926,10 @@ TEST_P(SpmdPartitioningTest,
                                             SpmdPartitionerOptions(),
                                             /*enable_enzyme_opt=*/true));
   const HloInstruction* root = module->entry_computation()->root_instruction();
-  auto input_x = AllOf(op::Parameter(0), op::Shape("f32[4,8]"));
+  // The operand's shards have the shape of the result's but belong to other
+  // devices, so the operand is moved first.
+  auto input_x = AllOf(op::CollectivePermute(op::Parameter(0)),
+                       op::Shape("f32[4,8]"));
   EXPECT_THAT(root,
               AllOf(op::DynamicUpdateSlice(
                         input_x,
@@ -12928,6 +12939,75 @@ TEST_P(SpmdPartitioningTest,
                                    _),
                         op::Constant(), op::Parameter(2)),
                     op::Shape("f32[4,8]")));
+}
+
+// The operand of the three tests above, and of the next ones, has shards of
+// the result's shape on other devices. These tests run the partitioned program
+// on every device and compare with the unpartitioned one. Without the reshard
+// of the operand the first three give wrong values on one device.
+TEST_P(SpmdPartitioningTest,
+       DynamicUpdateSliceInputAxisMismatchValuesWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule module
+
+    ENTRY entry {
+      %x = f32[8,8] parameter(0), sharding={devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+      %u = f32[4,8] parameter(1), sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+      %c0 = s32[] constant(0)
+      ROOT %dus = f32[8,8] dynamic-update-slice(%x, %u, %c0, %c0),
+        sharding={devices=[2,1,2]<=[4] last_tile_dim_replicate}
+    })hlo";
+  EXPECT_OK(PartitionAndCheckValues(hlo_string, /*num_devices=*/4, "",
+                                    /*enable_enzyme_opt=*/true));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DynamicUpdateSliceInputTransposed2DMeshValuesWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule module
+
+    ENTRY entry {
+      %x = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+      %u = f32[4,8] parameter(1), sharding={devices=[2,2]<=[2,2]T(1,0)}
+      %c0 = s32[] constant(0)
+      ROOT %dus = f32[8,8] dynamic-update-slice(%x, %u, %c0, %c0),
+        sharding={devices=[2,2]<=[2,2]T(1,0)}
+    })hlo";
+  EXPECT_OK(PartitionAndCheckValues(hlo_string, /*num_devices=*/4, "",
+                                    /*enable_enzyme_opt=*/true));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DynamicUpdateSliceStripInputTransposed2DMeshValuesWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule module
+
+    ENTRY entry {
+      %x = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+      %u = f32[2,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+      %c3 = s32[] constant(3)
+      %c0 = s32[] constant(0)
+      ROOT %dus = f32[8,8] dynamic-update-slice(%x, %u, %c3, %c0),
+        sharding={devices=[2,2]<=[2,2]T(1,0)}
+    })hlo";
+  EXPECT_OK(PartitionAndCheckValues(hlo_string, /*num_devices=*/4, "",
+                                    /*enable_enzyme_opt=*/true));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DynamicUpdateSliceInputSameLayoutValuesWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+    HloModule module
+
+    ENTRY entry {
+      %x = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+      %u = f32[4,8] parameter(1), sharding={devices=[2,2]<=[4]}
+      %c0 = s32[] constant(0)
+      ROOT %dus = f32[8,8] dynamic-update-slice(%x, %u, %c0, %c0),
+        sharding={devices=[2,2]<=[4]}
+    })hlo";
+  EXPECT_OK(PartitionAndCheckValues(hlo_string, /*num_devices=*/4, "",
+                                    /*enable_enzyme_opt=*/true));
 }
 
 TEST_P(SpmdPartitioningTest, DynamicUpdateSliceSingleDimensionWithEnzymeOpt) {
