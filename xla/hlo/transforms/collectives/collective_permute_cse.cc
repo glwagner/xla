@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -32,7 +31,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -65,13 +63,44 @@ static bool IsContained(const HloInstruction* large_slice,
   return true;
 }
 
-static absl::Status RemoveControlDependencies(
-    HloInstruction* small, HloInstruction* large,
-    HloReachabilityMap* reachability) {
-  CHECK(reachability != nullptr);
+// Whether `instruction` depends on `ancestor` through operands or control
+// predecessors. The pass rewrites the computation between queries, and an
+// HloReachabilityMap of the whole computation, which is quadratic in the number
+// of instructions, would have to be rebuilt after every rewrite. A search from
+// `instruction` towards its inputs visits every instruction at most once.
+static bool DependsOn(const HloInstruction* instruction,
+                      const HloInstruction* ancestor) {
+  if (instruction == ancestor) {
+    return true;
+  }
+  absl::flat_hash_set<const HloInstruction*> visited = {instruction};
+  std::vector<const HloInstruction*> stack = {instruction};
+  bool found = false;
+  auto visit = [&](const HloInstruction* input) {
+    if (input == ancestor) {
+      found = true;
+    } else if (visited.insert(input).second) {
+      stack.push_back(input);
+    }
+  };
+  while (!stack.empty() && !found) {
+    const HloInstruction* current = stack.back();
+    stack.pop_back();
+    for (const HloInstruction* operand : current->operands()) {
+      visit(operand);
+    }
+    for (const HloInstruction* predecessor : current->control_predecessors()) {
+      visit(predecessor);
+    }
+  }
+  return found;
+}
+
+static absl::Status RemoveControlDependencies(HloInstruction* small,
+                                              HloInstruction* large) {
   std::vector<HloInstruction*> preds_to_remove;
   for (HloInstruction* pred : large->control_predecessors()) {
-    if (pred == small || reachability->IsReachable(small, pred)) {
+    if (DependsOn(pred, small)) {
       preds_to_remove.push_back(pred);
     }
   }
@@ -372,8 +401,6 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
       continue;
     }
 
-    std::unique_ptr<HloReachabilityMap> reachability;
-
     std::vector<HloInstruction*> permutes;
     for (HloInstruction* inst : computation->MakeInstructionPostOrder()) {
       if (inst->opcode() == HloOpcode::kCollectivePermute) {
@@ -480,16 +507,11 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
               HloInstruction* union_permute = computation->AddInstruction(
                   a->CloneWithNewOperands(union_shape, {union_operand}));
               union_permute->set_metadata(a->metadata());
-              if (!reachability) {
-                reachability = HloReachabilityMap::Build(computation);
-              }
               for (HloInstruction* old : {a, b}) {
                 for (HloInstruction* pred : old->control_predecessors()) {
                   // A predecessor that itself depends on a or b would form a
                   // cycle through the slices that replace them.
-                  if (pred != a && pred != b &&
-                      !reachability->IsReachable(a, pred) &&
-                      !reachability->IsReachable(b, pred)) {
+                  if (!DependsOn(pred, a) && !DependsOn(pred, b)) {
                     ABSL_RETURN_IF_ERROR(
                         pred->AddControlDependencyTo(union_permute));
                   }
@@ -539,9 +561,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
                       computation->RemoveInstruction(old_operand));
                 }
               }
-              // The union takes a's slot and may absorb further permutes;
-              // the map no longer describes the computation.
-              reachability.reset();
+              // The union takes a's slot and may absorb further permutes.
               permutes[i] = a = union_permute;
               permutes[j] = nullptr;
               changed = true;
@@ -551,12 +571,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         }
 
         if (large && small) {
-          if (!reachability) {
-            reachability = HloReachabilityMap::Build(computation);
-          }
-          CHECK(reachability != nullptr);
-          ABSL_RETURN_IF_ERROR(
-              RemoveControlDependencies(small, large, reachability.get()));
+          ABSL_RETURN_IF_ERROR(RemoveControlDependencies(small, large));
 
           HloInstruction* replacement = large;
           if (is_window_cse) {
@@ -594,7 +609,6 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           // is, replacing the outputs that used small. We might affect memory
           // size if large is delayed. Replacement handles dependencies.
           ABSL_RETURN_IF_ERROR(small->ReplaceAllUsesWith(replacement));
-          reachability->Replace(small, replacement);
           if (small->user_count() == 0) {
             ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(small));
           }
@@ -643,11 +657,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
               !ArePairedRoots(wa.root, wb.root, &paired_root_cache)) {
             continue;
           }
-          if (!reachability) {
-            reachability = HloReachabilityMap::Build(computation);
-          }
-          if (reachability->IsReachable(a, b) ||
-              reachability->IsReachable(b, a)) {
+          if (DependsOn(b, a) || DependsOn(a, b)) {
             continue;
           }
 
@@ -663,9 +673,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           fused_permute->set_metadata(a->metadata());
           for (HloInstruction* old : {a, b}) {
             for (HloInstruction* pred : old->control_predecessors()) {
-              if (pred != a && pred != b &&
-                  !reachability->IsReachable(a, pred) &&
-                  !reachability->IsReachable(b, pred)) {
+              if (!DependsOn(pred, a) && !DependsOn(pred, b)) {
                 ABSL_RETURN_IF_ERROR(
                     pred->AddControlDependencyTo(fused_permute));
               }
@@ -716,7 +724,6 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
             }
             ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(old));
           }
-          reachability.reset();
           paired_root_cache.clear();
           permutes[i] = nullptr;
           permutes[j] = nullptr;

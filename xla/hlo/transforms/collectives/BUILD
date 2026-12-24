@@ -522,7 +522,6 @@ cc_library(
     hdrs = ["collective_permute_cse.h"],
     deps = [
         "//xla:shape_util",
-        "//xla/hlo/analysis:hlo_reachability",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/pass:hlo_pass_registry",
