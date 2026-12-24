@@ -562,8 +562,8 @@ TEST(ExecutionGraphTest, RandomOperationsMatchBruteForceOracle) {
   std::vector<std::shared_ptr<Resource>> resources = {
       Resource::Create(Resource::Kind::kToken),
       Resource::Create(Resource::Kind::kCollectiveCommunicator),
-      Resource::Create(Resource::Kind::kLaunchOrder),
-      Resource::Create(Resource::Kind::kLaunchOrder),
+      Resource::Create(Resource::Kind::kToken),
+      Resource::Create(Resource::Kind::kCollectiveCommunicator),
   };
 
   for (int trial = 0; trial < kNumTrials; ++trial) {
@@ -586,9 +586,9 @@ TEST(ExecutionGraphTest,
   allocations.emplace_back(/*index=*/0, kAllocSize, /*color=*/0);
   allocations.emplace_back(/*index=*/1, kAllocSize, /*color=*/0);
   constexpr Resource::Kind kKinds[] = {
-      Resource::Kind::kLaunchOrder,
       Resource::Kind::kToken,
-      Resource::Kind::kLaunchOrder,
+      Resource::Kind::kToken,
+      Resource::Kind::kCollectiveCommunicator,
       Resource::Kind::kCollectiveCommunicator,
   };
   std::vector<std::shared_ptr<Resource>> resources;
