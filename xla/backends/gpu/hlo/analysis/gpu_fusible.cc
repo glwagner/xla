@@ -1036,6 +1036,34 @@ bool MayCausePerformanceDropIfUnrolled(const HloFusionAdaptor& fusion) {
   // ReduceWindow, so if we unroll it might make parallelism even worse. For
   // small window sizes this is still ok.
   static constexpr int kMaxReduceWindowSize = 8;
+  // An unrolled thread computes `unroll_factor` output elements before it
+  // writes any of them, so every value of the fused expression is live
+  // `unroll_factor` times. Vector loads pay for that in fusions that mostly
+  // move data, but not in fusions that compute a long expression for each
+  // element (e.g. a finite-volume stencil with hundreds of operations and
+  // about a hundred loads): there the registers run out and the kernel slows
+  // down. Count the instructions that produce a value for each element.
+  static constexpr int kMaxComputeInstructionsForUnrolling = 128;
+  int compute_instructions = 0;
+  HloAnyOf(fusion, [&](auto node) {
+    switch (node.opcode()) {
+      case HloOpcode::kParameter:
+      case HloOpcode::kConstant:
+      case HloOpcode::kBroadcast:
+      case HloOpcode::kSlice:
+      case HloOpcode::kReshape:
+      case HloOpcode::kBitcast:
+      case HloOpcode::kTuple:
+      case HloOpcode::kGetTupleElement:
+        break;
+      default:
+        ++compute_instructions;
+    }
+    return false;
+  });
+  if (compute_instructions > kMaxComputeInstructionsForUnrolling) {
+    return true;
+  }
   return HloAnyOf(fusion, [&](auto node) {
     switch (node.opcode()) {
       case HloOpcode::kReduceWindow: {
