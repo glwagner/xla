@@ -16,7 +16,9 @@ limitations under the License.
 #include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -42,6 +44,101 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+// XLA_PERMUTE_PACK=N (N >= 2): the operands of one combined collective-permute
+// are packed into one buffer per element type, at most N operands to a buffer,
+// so that the collective sends one message per buffer instead of one per
+// operand. Unset, 0 or 1: stock behaviour. Read at every compile.
+int64_t PermutePackLimit() {
+  const char* value = std::getenv("XLA_PERMUTE_PACK");
+  return value == nullptr ? 0 : std::atoll(value);
+}
+
+// Replaces to_combine[i] (which exchanges operands[index_of[i]]) with a slice of
+// a collective-permute of packed buffers.
+absl::Status PackCollectivePermutes(
+    absl::Span<HloInstruction* const> to_combine,
+    absl::Span<HloInstruction* const> operands,
+    absl::Span<const int64_t> index_of, int64_t limit) {
+  HloComputation& computation = *to_combine.back()->parent();
+  std::vector<std::vector<int64_t>> buckets;
+  absl::flat_hash_map<PrimitiveType, int64_t> open_bucket;
+  std::vector<int64_t> bucket_of(operands.size());
+  std::vector<int64_t> offset(operands.size(), 0);
+  for (int64_t i = 0; i < operands.size(); ++i) {
+    const PrimitiveType type = operands[i]->shape().element_type();
+    auto it = open_bucket.find(type);
+    if (it == open_bucket.end() ||
+        static_cast<int64_t>(buckets[it->second].size()) >= limit) {
+      open_bucket[type] = buckets.size();
+      buckets.emplace_back();
+    }
+    bucket_of[i] = open_bucket[type];
+    buckets[bucket_of[i]].push_back(i);
+  }
+
+  std::vector<HloInstruction*> packed;
+  for (const std::vector<int64_t>& bucket : buckets) {
+    if (bucket.size() == 1) {
+      packed.push_back(operands[bucket[0]]);
+      continue;
+    }
+    const PrimitiveType type = operands[bucket[0]]->shape().element_type();
+    std::vector<HloInstruction*> flat;
+    int64_t length = 0;
+    for (int64_t i : bucket) {
+      const int64_t n = ShapeUtil::ElementsIn(operands[i]->shape());
+      flat.push_back(computation.AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(type, {n}), operands[i])));
+      offset[i] = length;
+      length += n;
+    }
+    packed.push_back(
+        computation.AddInstruction(HloInstruction::CreateConcatenate(
+            ShapeUtil::MakeShape(type, {length}), flat, 0)));
+  }
+
+  std::vector<const Shape*> packed_shapes;
+  for (HloInstruction* buffer : packed) {
+    packed_shapes.push_back(&buffer->shape());
+  }
+  const Shape shape = packed.size() == 1
+                          ? packed.front()->shape()
+                          : ShapeUtil::MakeTupleShapeWithPtrs(packed_shapes);
+  HloInstruction* combined =
+      computation.AddInstruction(HloInstruction::CreateCollectivePermute(
+          shape, packed, to_combine.front()->source_target_pairs(),
+          to_combine.front()->channel_id()));
+  combined->set_metadata(MergeMetadata(to_combine));
+  combined->set_frontend_attributes(MergeFrontendAttributes(to_combine));
+
+  std::vector<HloInstruction*> received(packed.size(), combined);
+  if (packed.size() > 1) {
+    for (int64_t b = 0; b < static_cast<int64_t>(packed.size()); ++b) {
+      received[b] = computation.AddInstruction(
+          HloInstruction::CreateGetTupleElement(packed[b]->shape(), combined,
+                                                b));
+    }
+  }
+
+  for (int64_t i = 0; i < static_cast<int64_t>(to_combine.size()); ++i) {
+    const int64_t index = index_of[i];
+    const int64_t b = bucket_of[index];
+    HloInstruction* piece = received[b];
+    if (buckets[b].size() > 1) {
+      const Shape& out = to_combine[i]->shape();
+      const int64_t n = ShapeUtil::ElementsIn(out);
+      HloInstruction* slice =
+          computation.AddInstruction(HloInstruction::CreateSlice(
+              ShapeUtil::MakeShape(out.element_type(), {n}), piece,
+              {offset[index]}, {offset[index] + n}, {1}));
+      piece = computation.AddInstruction(
+          HloInstruction::CreateReshape(out, slice));
+    }
+    ABSL_RETURN_IF_ERROR(computation.ReplaceInstruction(to_combine[i], piece));
+  }
+  return absl::OkStatus();
+}
 
 // Combines the elements of to_combine into a single CollectivePermute op. All
 // entries in to_combine must be CollectivePermute ops with the same
@@ -111,6 +208,16 @@ absl::Status CombineCollectivePermutes(
       operands.push_back(op);
       operand_shapes.push_back(&op->shape());
     }
+  }
+
+  if (const int64_t limit = PermutePackLimit();
+      limit >= 2 && operands.size() > 1) {
+    if (!enable_enzyme_comms_opt) {
+      forward_indices.resize(to_combine.size());
+      std::iota(forward_indices.begin(), forward_indices.end(), 0);
+    }
+    return PackCollectivePermutes(to_combine, operands, forward_indices,
+                                  limit);
   }
 
   HloInstruction* combined;
